@@ -1,11 +1,14 @@
 import Foundation
 import AVFoundation
 import CoreAudio
+import os
 
 /// Captures microphone audio and resamples it to the 16 kHz mono Float32 format
 /// Whisper expects. The full buffer is returned on `stop`.
 final class AudioRecorder {
-    private let engine = AVAudioEngine()
+    private static let log = Logger(subsystem: "com.looped.whisper", category: "audio")
+    private var engine = AVAudioEngine()
+    private var rawBuffers = 0
     private var converter: AVAudioConverter?
     private let targetFormat: AVAudioFormat
     private var samples: [Float] = []
@@ -40,6 +43,11 @@ final class AudioRecorder {
         guard !isRunning else { return }
         lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock()
 
+        // Fresh engine for every recording. A reused engine can stay bound to an old
+        // audio route, or stop delivering buffers after the first session (upstream
+        // issue #73, PR #75).
+        engine = AVAudioEngine()
+        rawBuffers = 0
         try startEngine()
         isRunning = true
         observeConfigurationChanges()
@@ -54,8 +62,10 @@ final class AudioRecorder {
         // which keeps following the system as the user changes inputs.
         applySelectedInputDevice(to: input)
         let inputFormat = input.outputFormat(forBus: 0)
+        Self.log.notice("startEngine in=\(inputFormat.sampleRate, privacy: .public)Hz/\(inputFormat.channelCount, privacy: .public)ch uid=\(UserDefaults.standard.string(forKey: PrefKey.inputDeviceUID) ?? "", privacy: .public)")
 
         guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            Self.log.error("converterUnavailable")
             throw RecorderError.converterUnavailable
         }
         lock.lock(); self.converter = converter; lock.unlock()
@@ -67,7 +77,9 @@ final class AudioRecorder {
         engine.prepare()
         do {
             try engine.start()
+            Self.log.notice("engine started")
         } catch {
+            Self.log.error("engine.start failed: \(error.localizedDescription, privacy: .public)")
             input.removeTap(onBus: 0)
             throw RecorderError.engineStartFailed(error.localizedDescription)
         }
@@ -82,11 +94,13 @@ final class AudioRecorder {
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
             guard let self, self.isRunning else { return }
+            Self.log.notice("configuration change: restarting (engineRunning=\(self.engine.isRunning, privacy: .public))")
             self.engine.inputNode.removeTap(onBus: 0)
             self.engine.stop()
             do {
                 try self.startEngine()
             } catch {
+                Self.log.error("couldn't resume after an input change: \(error.localizedDescription, privacy: .public)")
                 NSLog("AudioRecorder: couldn't resume after an input change: \(error.localizedDescription)")
             }
         }
@@ -105,7 +119,9 @@ final class AudioRecorder {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         isRunning = false
-        lock.lock(); let result = samples; samples.removeAll(); lock.unlock()
+        lock.lock(); let result = samples; let buffers = rawBuffers; samples.removeAll(); lock.unlock()
+        let peak = result.reduce(Float(0)) { max($0, abs($1)) }
+        Self.log.notice("stop buffers=\(buffers, privacy: .public) frames=\(result.count, privacy: .public) peak=\(peak, privacy: .public)")
         return result
     }
 
@@ -170,7 +186,7 @@ final class AudioRecorder {
     }
 
     private func append(buffer: AVAudioPCMBuffer) {
-        lock.lock(); let converter = self.converter; lock.unlock()
+        lock.lock(); rawBuffers += 1; let converter = self.converter; lock.unlock()
         guard let converter else { return }
 
         let ratio = targetFormat.sampleRate / buffer.format.sampleRate
