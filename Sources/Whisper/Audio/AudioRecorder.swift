@@ -1,123 +1,161 @@
 import Foundation
 import AVFoundation
 import CoreAudio
+import CoreMedia
 import os
 
-/// Captures microphone audio and resamples it to the 16 kHz mono Float32 format
-/// Whisper expects. The full buffer is returned on `stop`.
-final class AudioRecorder {
+/// Captures microphone audio as the 16 kHz mono Float32 samples Whisper
+/// expects. The full buffer is returned on `stop`.
+///
+/// Capture uses `AVCaptureSession`, not `AVAudioEngine`. An engine always opens
+/// the default *output* device next to the input. With a Bluetooth headset as
+/// output and the built-in mic as input, that forces a combined device. The
+/// engine then reports the old input format, fails to start, and macOS stops it
+/// again and again, so no audio ever arrives. A capture session only reads the
+/// input device and leaves the output alone. It also converts to the format we
+/// ask for, so no converter of our own is needed.
+final class AudioRecorder: NSObject {
     private static let log = Logger(subsystem: "com.looped.whisper", category: "audio")
-    private var engine = AVAudioEngine()
-    private var rawBuffers = 0
-    private var converter: AVAudioConverter?
-    private let targetFormat: AVAudioFormat
-    private var samples: [Float] = []
-    private let lock = NSLock()
-    private(set) var isRunning = false
-    private var configurationObserver: NSObjectProtocol?
 
     /// Whisper's required input format.
     static let targetSampleRate: Double = 16_000
 
-    init() {
-        targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: AudioRecorder.targetSampleRate,
-            channels: 1,
-            interleaved: false
-        )!
-    }
+    private var session: AVCaptureSession?
+    private var output: AVCaptureAudioDataOutput?
+    private let queue = DispatchQueue(label: "com.looped.whisper.capture")
+    private var samples: [Float] = []
+    private var rawBuffers = 0
+    private var badFormatLogged = false
+    private let lock = NSLock()
+    private(set) var isRunning = false
+    private var observers: [NSObjectProtocol] = []
 
     enum RecorderError: Error, LocalizedError {
-        case converterUnavailable
-        case engineStartFailed(String)
+        case noInputDevice
+        case captureFailed(String)
         var errorDescription: String? {
             switch self {
-            case .converterUnavailable: return "Could not create audio converter."
-            case .engineStartFailed(let m): return "Audio engine failed: \(m)"
+            case .noInputDevice: return "No microphone found."
+            case .captureFailed(let m): return "Audio capture failed: \(m)"
             }
         }
     }
 
     func start() throws {
         guard !isRunning else { return }
-        lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock()
-
-        // Fresh engine for every recording. A reused engine can stay bound to an old
-        // audio route, or stop delivering buffers after the first session (upstream
-        // issue #73, PR #75).
-        engine = AVAudioEngine()
-        rawBuffers = 0
-        try startEngine()
+        lock.lock(); samples.removeAll(keepingCapacity: true); rawBuffers = 0; badFormatLogged = false; lock.unlock()
+        try startSession()
         isRunning = true
-        observeConfigurationChanges()
+        observeCaptureFailures()
     }
 
-    /// Points the input node at the chosen device, taps it and starts the
-    /// engine. Shared by `start` and by the rebuild after a device change.
-    private func startEngine() throws {
-        let input = engine.inputNode
-        // Route capture to the user-selected input device. When the persisted UID is
-        // empty (or the device is gone) we leave the input node on the OS default,
-        // which keeps following the system as the user changes inputs.
-        applySelectedInputDevice(to: input)
-        let inputFormat = input.outputFormat(forBus: 0)
-        Self.log.notice("startEngine in=\(inputFormat.sampleRate, privacy: .public)Hz/\(inputFormat.channelCount, privacy: .public)ch uid=\(UserDefaults.standard.string(forKey: PrefKey.inputDeviceUID) ?? "", privacy: .public)")
-
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            Self.log.error("converterUnavailable")
-            throw RecorderError.converterUnavailable
-        }
-        lock.lock(); self.converter = converter; lock.unlock()
-
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.append(buffer: buffer)
+    /// Builds a fresh capture session on the chosen device and starts it. Shared by
+    /// `start` and by the rebuild after the device disappears.
+    private func startSession() throws {
+        guard let device = captureDevice() else {
+            Self.log.error("no input device")
+            throw RecorderError.noInputDevice
         }
 
-        engine.prepare()
+        let session = AVCaptureSession()
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: AudioRecorder.targetSampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+
         do {
-            try engine.start()
-            Self.log.notice("engine started")
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input), session.canAddOutput(output) else {
+                throw RecorderError.captureFailed("cannot use \(device.localizedName)")
+            }
+            session.addInput(input)
+            session.addOutput(output)
+        } catch let error as RecorderError {
+            Self.log.error("session setup failed: \(error.localizedDescription, privacy: .public)")
+            throw error
         } catch {
-            Self.log.error("engine.start failed: \(error.localizedDescription, privacy: .public)")
-            input.removeTap(onBus: 0)
-            throw RecorderError.engineStartFailed(error.localizedDescription)
+            Self.log.error("session setup failed: \(error.localizedDescription, privacy: .public)")
+            throw RecorderError.captureFailed(error.localizedDescription)
         }
+
+        lock.lock(); self.output = output; lock.unlock()
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.startRunning()
+        guard session.isRunning else {
+            output.setSampleBufferDelegate(nil, queue: nil)
+            lock.lock(); self.output = nil; lock.unlock()
+            Self.log.error("session did not start on \(device.localizedName, privacy: .public)")
+            throw RecorderError.captureFailed("could not start \(device.localizedName)")
+        }
+        self.session = session
+        Self.log.notice("capture started on \(device.localizedName, privacy: .public)")
     }
 
-    /// The engine stops itself when its input changes mid-recording (AirPods
-    /// connect, a USB mic is unplugged). Rebuild it on the new device and keep
-    /// what was captured so far, instead of ending the dictation with half of it.
-    private func observeConfigurationChanges() {
-        guard configurationObserver == nil else { return }
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in
+    private func stopSession() {
+        lock.lock(); let output = self.output; self.output = nil; lock.unlock()
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        session?.stopRunning()
+        session = nil
+    }
+
+    /// An explicit choice is honoured. Left on "System Default", a Bluetooth
+    /// headset is passed over for the built-in mic: opening its microphone
+    /// drops the headset into call quality for whatever is playing.
+    private func captureDevice() -> AVCaptureDevice? {
+        let uid = UserDefaults.standard.string(forKey: PrefKey.inputDeviceUID) ?? ""
+        if AudioInputDevices.deviceID(forUID: uid) != nil, let device = AVCaptureDevice(uniqueID: uid) {
+            return device
+        }
+        if let builtIn = AudioInputDevices.builtInInsteadOfBluetoothDefault(),
+           let builtInUID = AudioInputDevices.all().first(where: { $0.deviceID == builtIn })?.uid,
+           let device = AVCaptureDevice(uniqueID: builtInUID) {
+            return device
+        }
+        return AVCaptureDevice.default(for: .audio)
+    }
+
+    /// The device can disappear mid-recording (a USB mic is unplugged, a headset
+    /// switches off). Rebuild the session on whatever device is available now and
+    /// keep what was captured so far, instead of ending the dictation early.
+    private func observeCaptureFailures() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let rebuild: (Notification) -> Void = { [weak self] note in
             guard let self, self.isRunning else { return }
-            Self.log.notice("configuration change: restarting (engineRunning=\(self.engine.isRunning, privacy: .public))")
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.engine.stop()
+            Self.log.notice("capture interrupted (\(note.name.rawValue, privacy: .public)): restarting")
+            self.stopSession()
             do {
-                try self.startEngine()
+                try self.startSession()
             } catch {
-                Self.log.error("couldn't resume after an input change: \(error.localizedDescription, privacy: .public)")
-                NSLog("AudioRecorder: couldn't resume after an input change: \(error.localizedDescription)")
+                Self.log.error("couldn't resume capture: \(error.localizedDescription, privacy: .public)")
+                NSLog("AudioRecorder: couldn't resume capture: \(error.localizedDescription)")
             }
         }
+        observers = [
+            center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: nil,
+                               queue: .main, using: rebuild),
+            center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil,
+                               queue: .main, using: rebuild)
+        ]
     }
 
-    private func stopObservingConfigurationChanges() {
-        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-        configurationObserver = nil
+    private func stopObservingCaptureFailures() {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers = []
     }
 
     /// Stops capture and returns the accumulated 16 kHz mono samples.
     @discardableResult
     func stop() -> [Float] {
         guard isRunning else { return [] }
-        stopObservingConfigurationChanges()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        stopObservingCaptureFailures()
+        stopSession()
         isRunning = false
         lock.lock(); let result = samples; let buffers = rawBuffers; samples.removeAll(); lock.unlock()
         let peak = result.reduce(Float(0)) { max($0, abs($1)) }
@@ -159,60 +197,41 @@ final class AudioRecorder {
         lock.lock(); defer { lock.unlock() }
         return samples
     }
+}
 
-    /// Points the engine's input node at the persisted device. A non-empty,
-    /// currently-present UID overrides the OS default; otherwise capture follows the
-    /// system default input device.
-    private func applySelectedInputDevice(to input: AVAudioInputNode) {
-        let uid = UserDefaults.standard.string(forKey: PrefKey.inputDeviceUID) ?? ""
-        // An explicit choice is honoured. Left on "System Default", a Bluetooth
-        // headset is passed over for the built-in mic: opening its microphone
-        // drops the headset into call quality for whatever is playing.
-        guard let deviceID = AudioInputDevices.deviceID(forUID: uid)
-            ?? AudioInputDevices.builtInInsteadOfBluetoothDefault() else { return }
+extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
+    func captureOutput(_ captureOutput: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        // Ignore late buffers from a session that was already stopped or replaced.
+        lock.lock(); let current = output; lock.unlock()
+        guard captureOutput === current else { return }
 
-        // The input node is backed by an HAL audio unit; setting its current device
-        // reroutes capture without rebuilding the engine.
-        guard let unit = input.audioUnit else { return }
-        var device = deviceID
-        AudioUnitSetProperty(
-            unit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &device,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-    }
+        guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
-    private func append(buffer: AVAudioPCMBuffer) {
-        lock.lock(); rawBuffers += 1; let converter = self.converter; lock.unlock()
-        guard let converter else { return }
-
-        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 1024)
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-
-        var fed = false
-        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-            if fed {
-                outStatus.pointee = .noDataNow
-                return nil
+        // The settings above ask for exactly this. Anything else would be read wrongly.
+        guard asbd.mSampleRate == AudioRecorder.targetSampleRate, asbd.mChannelsPerFrame == 1,
+              asbd.mBitsPerChannel == 32, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else {
+            lock.lock(); let first = !badFormatLogged; badFormatLogged = true; lock.unlock()
+            if first {
+                Self.log.error("unexpected format \(asbd.mSampleRate, privacy: .public)Hz/\(asbd.mChannelsPerFrame, privacy: .public)ch/\(asbd.mBitsPerChannel, privacy: .public)bit")
             }
-            fed = true
-            outStatus.pointee = .haveData
-            return buffer
+            return
         }
 
-        var error: NSError?
-        let statusResult = converter.convert(to: outBuffer, error: &error, withInputFrom: inputBlock)
-        guard statusResult != .error, let channel = outBuffer.floatChannelData else { return }
+        let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+        guard count > 0 else { return }
+        var chunk = [Float](repeating: 0, count: count)
+        let status = chunk.withUnsafeMutableBytes {
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size,
+                                       destination: $0.baseAddress!)
+        }
+        guard status == kCMBlockBufferNoErr else { return }
 
-        let frames = Int(outBuffer.frameLength)
-        guard frames > 0 else { return }
-        let ptr = channel[0]
         lock.lock()
-        samples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: frames))
+        rawBuffers += 1
+        samples.append(contentsOf: chunk)
         lock.unlock()
     }
 }
